@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/abdulsalam401/ReconForge"><img src="https://img.shields.io/badge/version-0.2.0-cyan?style=for-the-badge&logo=git" alt="Version"></a>
+  <a href="https://github.com/abdulsalam401/reconforge"><img src="https://img.shields.io/badge/version-0.2.0-cyan?style=for-the-badge&logo=git" alt="Version"></a>
   <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.8+-blue?style=for-the-badge&logo=python&logoColor=white" alt="Python Version"></a>
   <a href="https://salamcs.app"><img src="https://img.shields.io/badge/Author-Abdul%20Salam-purple?style=for-the-badge&logo=safari" alt="Author"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=for-the-badge" alt="License"></a>
@@ -52,7 +52,7 @@ Unlike generic web crawlers, ReconForge focuses on uncovering high-value securit
 
 ```bash
 # Clone the repository
-git clone https://github.com/abdulsalam401/ReconForge.git
+git clone https://github.com/abdulsalam401/reconforge.git
 cd ReconForge
 
 # Install dependencies and package in editable mode

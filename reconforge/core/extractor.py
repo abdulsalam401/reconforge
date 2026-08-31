@@ -5,7 +5,7 @@ Endpoint and Resource Extraction Engine
 import re
 import json
 from typing import List, Dict, Set, Optional
-from urllib.parse import urlparse, urljoin
+from urllib.parse import urlparse, urljoin, parse_qs
 import requests
 from bs4 import BeautifulSoup
 
@@ -17,8 +17,10 @@ except ImportError:
 
 from ..config import Config
 
+VALID_PARAM_PATTERN = re.compile(r'^[a-zA-Z_][a-zA-Z0-9_\-\.]{0,39}$')
+
 class Extractor:
-    """Extract endpoints, APIs, and resources from web content"""
+    """Extract endpoints, API paths, and query parameters from web content"""
     
     def __init__(self, config: Config):
         self.config = config
@@ -27,41 +29,27 @@ class Extractor:
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) ReconForge/0.2.0'
         })
         
-        # API detection patterns
+        # API and Route detection patterns
         self.api_patterns = [
             r'["\'](/api/[^\s"\'`]+)["\']',
             r'["\'](/v\d+/[^\s"\'`]+)["\']',
             r'["\'](/graphql[^\s"\'`]*)["\']',
             r'["\'](/rest/[^\s"\'`]+)["\']',
-            r'["\'](/soap/[^\s"\'`]+)["\']',
-            r'["\'](/rpc/[^\s"\'`]+)["\']',
             r'["\'](/service/[^\s"\'`]+)["\']',
-            r'["\'](/endpoint/[^\s"\'`]+)["\']',
-            r'["\'](/webhooks?/[^\s"\'`]+)["\']',
-            r'["\'](/callback/[^\s"\'`]+)["\']',
             r'["\'](/auth/[^\s"\'`]+)["\']',
             r'["\'](/oauth/[^\s"\'`]+)["\']',
         ]
         
-        # JavaScript endpoint indicators
+        # JavaScript network indicators
         self.js_patterns = [
-            r'fetch\s*\(\s*["\'`]([^"\'`]+)["\'`]',
-            r'axios\.[a-zA-Z0-9_$]+\s*\(\s*["\'`]([^"\'`]+)["\'`]',
-            r'\$\.(get|post|put|delete|ajax)\s*\(\s*["\'`]([^"\'`]+)["\'`]',
-            r'XMLHttpRequest.*\.open\s*\(\s*["\'][^"\']+["\']\s*,\s*["\'`]([^"\'`]+)["\'`]',
-            r'new\s+WebSocket\s*\(\s*["\'`]([^"\'`]+)["\'`]',
-            r'EventSource\s*\(\s*["\'`]([^"\'`]+)["\'`]',
-        ]
-        
-        # Parameter extraction patterns
-        self.param_patterns = [
-            r'["\']([a-zA-Z_][a-zA-Z0-9_]*)["\']\s*:\s*["\'][^"\']*["\']',
-            r'\?([^=&\s]+)=([^&\s]*)',
-            r'&([^=&\s]+)=([^&\s]*)',
+            r'fetch\s*\(\s*["\'`]([^"\'`\s]+)["\'`]',
+            r'axios\.[a-zA-Z0-9_$]+\s*\(\s*["\'`]([^"\'`\s]+)["\'`]',
+            r'\$\.(?:get|post|ajax)\s*\(\s*["\'`]([^"\'`\s]+)["\'`]',
+            r'XMLHttpRequest.*\.open\s*\(\s*["\'][^"\']+["\']\s*,\s*["\'`]([^"\'`\s]+)["\'`]',
         ]
     
     def extract_all(self, urls: List[str]) -> Dict[str, List[str]]:
-        """Extract everything from a list of URLs"""
+        """Extract endpoints and parameters from given URLs"""
         results = {
             'endpoints': set(),
             'javascript': set(),
@@ -70,10 +58,10 @@ class Extractor:
         }
         
         for url in urls:
-            if not self.config.quiet:
-                print(f"    ├── Extracting from: {url}")
-            
             try:
+                # Extract query parameters from URL itself
+                self._extract_params_from_url(url, results)
+                
                 response = self.session.get(url, timeout=self.config.timeout, verify=False)
                 if response.status_code != 200:
                     continue
@@ -81,7 +69,6 @@ class Extractor:
                 content = response.text
                 content_type = response.headers.get('content-type', '').lower()
                 
-                # Extract based on content type
                 if 'javascript' in content_type:
                     self._extract_from_js(content, url, results)
                 elif 'html' in content_type:
@@ -93,18 +80,30 @@ class Extractor:
                 continue
         
         return {
-            'endpoints': sorted(results['endpoints']),
-            'javascript': sorted(results['javascript']),
-            'api_routes': sorted(results['api_routes']),
-            'parameters': sorted(results['parameters'])
+            'endpoints': sorted(list(results['endpoints'])),
+            'javascript': sorted(list(results['javascript'])),
+            'api_routes': sorted(list(results['api_routes'])),
+            'parameters': sorted(list(results['parameters']))
         }
     
+    def _extract_params_from_url(self, url: str, results: Dict):
+        """Extract query parameters directly from structured URLs"""
+        try:
+            parsed = urlparse(url)
+            query_dict = parse_qs(parsed.query)
+            for param_key in query_dict.keys():
+                clean_key = param_key.strip()
+                if self._is_valid_param(clean_key):
+                    results['parameters'].add(clean_key)
+        except Exception:
+            pass
+    
     def _extract_from_html(self, html: str, base_url: str, results: Dict):
-        """Extract from HTML content"""
+        """Extract script sources, inline JS, forms, and paths from HTML"""
         try:
             soup = BeautifulSoup(html, 'html.parser')
             
-            # Extract JavaScript files
+            # 1. External JavaScript references
             for script in soup.find_all('script', src=True):
                 src = script.get('src')
                 if src:
@@ -112,7 +111,20 @@ class Extractor:
                     if full_url.startswith(('http://', 'https://')):
                         results['javascript'].add(full_url)
             
-            # Extract inline JavaScript
+            # 2. Form input field names as query parameters
+            for form in soup.find_all('form'):
+                action = form.get('action')
+                if action:
+                    endpoint_url = self._normalize_url(action, base_url)
+                    if endpoint_url:
+                        results['endpoints'].add(endpoint_url)
+                
+                for input_elem in form.find_all(['input', 'textarea', 'select']):
+                    name = input_elem.get('name')
+                    if name and self._is_valid_param(name):
+                        results['parameters'].add(name.strip())
+            
+            # 3. Inline scripts
             for script in soup.find_all('script'):
                 if script.string:
                     js_content = script.string
@@ -123,55 +135,62 @@ class Extractor:
                             pass
                     self._extract_from_js(js_content, base_url, results)
             
-            # Extract API endpoints from raw HTML text
+            # 4. Text matches for API routes
             self._extract_from_text(html, base_url, results)
             
         except Exception:
             pass
     
     def _extract_from_js(self, js_content: str, base_url: str, results: Dict):
-        """Extract from JavaScript content"""
-        # Check API patterns
+        """Extract API paths and parameters from JavaScript code"""
+        # API route matches
         for pattern in self.api_patterns:
-            matches = re.findall(pattern, js_content, re.IGNORECASE)
-            for match in matches:
-                full_url = self._normalize_url(match, base_url)
+            for match in re.finditer(pattern, js_content, re.IGNORECASE):
+                val = match.group(1)
+                full_url = self._normalize_url(val, base_url)
                 if full_url:
-                    if any(api in full_url.lower() for api in ['/api/', '/v1/', '/v2/', '/v3/', '/graphql', '/rest/']):
+                    if any(r in full_url.lower() for r in ['/api/', '/v1/', '/v2/', '/graphql']):
                         results['api_routes'].add(full_url)
                     results['endpoints'].add(full_url)
         
-        # Check JS patterns
+        # JS network call matches
         for pattern in self.js_patterns:
-            matches = re.findall(pattern, js_content, re.IGNORECASE)
-            for match in matches:
-                target = match[-1] if isinstance(match, tuple) else match
-                full_url = self._normalize_url(target, base_url)
+            for match in re.finditer(pattern, js_content, re.IGNORECASE):
+                val = match.group(1)
+                full_url = self._normalize_url(val, base_url)
                 if full_url:
                     results['endpoints'].add(full_url)
         
-        # Extract parameters
-        for pattern in self.param_patterns:
-            matches = re.findall(pattern, js_content, re.IGNORECASE)
-            for match in matches:
-                param = match[0] if isinstance(match, tuple) else match
-                if param and len(param) < 50:
-                    results['parameters'].add(param)
+        # High confidence query parameters extracted from URL literals or payload objects
+        url_param_matches = re.findall(r'[?&]([a-zA-Z_][a-zA-Z0-9_\-\.]{0,35})=', js_content)
+        for p in url_param_matches:
+            if self._is_valid_param(p):
+                results['parameters'].add(p)
     
     def _extract_from_text(self, text: str, base_url: str, results: Dict):
-        """Generic text extraction"""
+        """Generic endpoint pattern matching"""
         for pattern in self.api_patterns:
-            matches = re.findall(pattern, text, re.IGNORECASE)
-            for match in matches:
-                full_url = self._normalize_url(match, base_url)
+            for match in re.finditer(pattern, text, re.IGNORECASE):
+                val = match.group(1)
+                full_url = self._normalize_url(val, base_url)
                 if full_url:
                     results['endpoints'].add(full_url)
     
+    def _is_valid_param(self, param: str) -> bool:
+        """Validate clean identifier names and reject JS syntax noise"""
+        if not param:
+            return False
+        # Reject operators, numbers-only, and punctuation artifacts
+        if not VALID_PARAM_PATTERN.match(param):
+            return False
+        # Skip common JS reserved words / minified noise
+        noise_words = {'return', 'function', 'var', 'let', 'const', 'true', 'false', 'null', 'undefined', 'typeof'}
+        return param.lower() not in noise_words
+    
     def _normalize_url(self, url: str, base_url: str) -> Optional[str]:
-        """Normalize URL to absolute path"""
+        """Normalize URL candidate to absolute HTTP/HTTPS format"""
         if not url:
             return None
-        
         url = url.strip()
         if url.startswith('//'):
             url = 'https:' + url
@@ -182,5 +201,4 @@ class Extractor:
         
         if not url.startswith(('http://', 'https://')):
             return None
-        
         return url

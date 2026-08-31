@@ -51,7 +51,7 @@ class Crawler:
         self.visited.add(url)
         
         if not self.config.quiet:
-            print(f"    ├── Crawling [depth={current_depth}]: {url}")
+            print(f"    |-- Crawling [depth={current_depth}]: {url}")
         
         html = self._fetch_url(url)
         if not html:

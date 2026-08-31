@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ReconForge CLI - Main entry point
+ReconForge CLI - Main Application Entry Point
 """
 
 import sys
@@ -8,28 +8,45 @@ import json
 import argparse
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Optional, List, Dict
 import requests
 from urllib3.exceptions import InsecureRequestWarning
 
-# Disable SSL warnings
+# Configure UTF-8 for console output on Windows
+if hasattr(sys.stdout, 'reconfigure'):
+    try:
+        sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+        sys.stderr.reconfigure(encoding='utf-8', errors='replace')
+    except Exception:
+        pass
+
+# Disable SSL verification warnings
 requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
 
 from . import __version__
 from .core.crawler import Crawler
 from .core.extractor import Extractor
+from .core.scope import ScopeManager
+from .core.tech_detector import TechDetector
+from .core.subdomain import SubdomainDiscoverer
 from .output.formatter import Formatter
 from .config import Config, DEFAULT_CONFIG
 
 class ReconForge:
-    """Main ReconForge application"""
+    """Main reconnaissance application orchestrator"""
     
     def __init__(self, config: Optional[Config] = None):
         self.config = config or DEFAULT_CONFIG
         self.crawler = Crawler(self.config)
         self.extractor = Extractor(self.config)
+        self.tech_detector = TechDetector()
+        self.subdomain_discoverer = SubdomainDiscoverer(
+            timeout=self.config.timeout,
+            threads=self.config.threads
+        )
         self.formatter = Formatter(self.config)
-        self.results = {
+        self.scope: Optional[ScopeManager] = None
+        self.results: Dict = {
             'target': '',
             'timestamp': datetime.now().isoformat(),
             'urls': [],
@@ -37,84 +54,143 @@ class ReconForge:
             'javascript': [],
             'api_routes': [],
             'parameters': [],
-            'statistics': {}
+            'subdomains': [],
+            'technologies': {},
+            'statistics': {},
+            'scope_summary': {}
         }
     
-    def run(self, target: str, depth: int = 1, output_dir: Optional[str] = None):
-        """Main execution flow"""
+    def log(self, message: str):
+        """Log progress to stderr so stdout remains clean for piped output"""
+        if not self.config.quiet:
+            sys.stderr.write(f"{message}\n")
+            sys.stderr.flush()
+    
+    def run(self, target: str, depth: int = 1, output_dir: Optional[str] = None,
+            discover_subdomains: bool = False, detect_tech: bool = False):
+        """Execute reconnaissance pipeline"""
         target = self._normalize_url(target)
         self.results['target'] = target
         
-        if not self.config.quiet:
-            print(f"\n{'='*50}")
-            print(f"  RECONFORGE v{__version__}")
-            print(f"  Web Reconnaissance & Endpoint Discovery")
-            print(f"{'='*50}\n")
-            print(f"[+] Target: {target}")
-            print(f"[+] Depth: {depth}")
-            print(f"[+] Mode: Passive Discovery\n")
+        # Initialize scope manager
+        domain = ScopeManager.extract_base_domain(target)
+        self.scope = ScopeManager(domain)
         
-        # Phase 1: Crawling
-        if not self.config.quiet:
-            print("[*] Phase 1: Crawling target...")
+        self.log(f"\n{'='*50}")
+        self.log(f"  RECONFORGE v{__version__}")
+        self.log(f"  Web Reconnaissance & Endpoint Discovery")
+        self.log(f"{'='*50}\n")
+        self.log(f"[+] Target: {target}")
+        self.log(f"[+] Domain: {domain}")
+        self.log(f"[+] Depth: {depth}")
+        self.log(f"[+] Subdomain Discovery: {'Enabled' if discover_subdomains else 'Disabled'}")
+        self.log(f"[+] Tech Detection: {'Enabled' if detect_tech else 'Disabled'}\n")
+        
+        # Phase 0: Subdomain Discovery
+        if discover_subdomains:
+            self.log("[*] Phase 0: Discovering subdomains...")
+            subdomains = self.subdomain_discoverer.discover(domain)
+            self.results['subdomains'] = subdomains
+            self.log(f"    ✓ Discovered {len(subdomains)} subdomains")
+            
+            for sub in subdomains:
+                self.scope.add_allowed_subdomain(sub)
+        
+        # Phase 1: Web Crawling
+        self.log("[*] Phase 1: Crawling target...")
         crawled_urls = self.crawler.crawl(target, depth)
-        self.results['urls'] = crawled_urls
-        if not self.config.quiet:
-            print(f"    ✓ Discovered {len(crawled_urls)} URLs")
+        
+        # Scope boundary filtering
+        in_scope_urls = self.scope.filter_urls(crawled_urls) if self.scope else crawled_urls
+        self.results['urls'] = in_scope_urls
+        self.log(f"    ✓ Found {len(in_scope_urls)} in-scope URLs")
         
         # Phase 2: Extraction
-        if not self.config.quiet:
-            print("[*] Phase 2: Extracting endpoints and resources...")
-        extracted = self.extractor.extract_all(crawled_urls)
+        self.log("[*] Phase 2: Extracting endpoints and resources...")
+        extracted = self.extractor.extract_all(in_scope_urls)
         
         self.results['endpoints'] = extracted.get('endpoints', [])
         self.results['javascript'] = extracted.get('javascript', [])
         self.results['api_routes'] = extracted.get('api_routes', [])
         self.results['parameters'] = extracted.get('parameters', [])
         
-        if not self.config.quiet:
-            print(f"    ✓ Found {len(self.results['endpoints'])} endpoints")
-            print(f"    ✓ Found {len(self.results['api_routes'])} API routes")
-            print(f"    ✓ Found {len(self.results['javascript'])} JS files")
-            print(f"    ✓ Found {len(self.results['parameters'])} parameters")
+        self.log(f"    ✓ Found {len(self.results['endpoints'])} endpoints")
+        self.log(f"    ✓ Found {len(self.results['api_routes'])} API routes")
+        self.log(f"    ✓ Found {len(self.results['javascript'])} JS files")
+        self.log(f"    ✓ Found {len(self.results['parameters'])} parameters")
         
-        # Phase 3: Analysis
-        if not self.config.quiet:
-            print("[*] Phase 3: Analyzing results...")
+        # Phase 3: Technology Detection
+        if detect_tech:
+            self.log("[*] Phase 3: Fingerprinting technologies...")
+            self.results['technologies'] = self._detect_technologies(in_scope_urls)
+            tech_count = len(self.results['technologies'].get('technologies', []))
+            self.log(f"    ✓ Detected {tech_count} technologies / headers")
+        
+        # Phase 4: Analysis
+        self.log("[*] Phase 4: Compiling summary dataset...")
         self.results['statistics'] = self._generate_stats()
+        self.results['scope_summary'] = self.scope.get_summary()
         
-        # Phase 4: Output
+        # Phase 5: Output Generation
         if output_dir:
-            if not self.config.quiet:
-                print("[*] Phase 4: Saving output...")
+            self.log("[*] Phase 5: Saving output reports...")
             output_path = Path(output_dir)
             self.formatter.save_all(self.results, output_path)
-            if not self.config.quiet:
-                print(f"    ✓ Results saved to: {output_path}")
+            self.log(f"    ✓ Results saved to: {output_path}")
         else:
             if not self.config.quiet:
-                self._print_summary()
-                self._print_results()
+                self._print_terminal_summary()
         
-        if not self.config.quiet:
-            print(f"\n[+] ReconForge completed successfully!")
+        self.log(f"\n[+] ReconForge completed successfully!")
         return self.results
     
     def _normalize_url(self, url: str) -> str:
-        """Normalize URL with proper protocol"""
-        url = url.strip()
-        
+        """Robust URL normalizer handling typos, missing protocols, and slashes"""
+        clean = url.strip()
         import re
-        if not re.match(r'^https?://', url, re.IGNORECASE):
-            # Fix typos like https:domain or http:domain
-            url = re.sub(r'^https?:/*', 'https://', url, flags=re.IGNORECASE)
-            if not url.startswith('https://'):
-                url = 'https://' + url
+        if not re.match(r'^https?://', clean, re.IGNORECASE):
+            clean = re.sub(r'^https?:/*', '', clean, flags=re.IGNORECASE)
+            clean = re.sub(r'^http?:/*', '', clean, flags=re.IGNORECASE)
+            clean = 'https://' + clean.lstrip('/')
+        return clean.rstrip('/')
+    
+    def _detect_technologies(self, urls: List[str]) -> Dict:
+        """Analyze HTTP headers and HTML bodies for technology signatures"""
+        all_tech = {'technologies': [], 'headers': {}}
+        sample_urls = urls[:10] if urls else [self.results['target']]
         
-        return url.rstrip('/')
+        for url in sample_urls:
+            try:
+                response = requests.get(
+                    url,
+                    timeout=self.config.timeout,
+                    verify=False,
+                    headers={'User-Agent': 'Mozilla/5.0 ReconForge/0.2.0'}
+                )
+                tech = self.tech_detector.detect(
+                    url,
+                    dict(response.headers),
+                    response.text[:20000]
+                )
+                all_tech['technologies'].extend(tech.get('technologies', []))
+                all_tech['headers'].update(tech.get('headers', {}))
+            except Exception:
+                continue
+        
+        # Deduplicate
+        unique_tech = []
+        seen = set()
+        for tech in all_tech['technologies']:
+            key = f"{tech['name']}_{tech['category']}"
+            if key not in seen:
+                seen.add(key)
+                unique_tech.append(tech)
+        
+        all_tech['technologies'] = unique_tech
+        return all_tech
     
     def _generate_stats(self) -> dict:
-        """Generate statistics"""
+        """Generate numerical discovery summary"""
         domains = set()
         for u in self.results['urls']:
             if '://' in u:
@@ -126,13 +202,14 @@ class ReconForge:
             'total_api_routes': len(self.results['api_routes']),
             'total_js_files': len(self.results['javascript']),
             'total_parameters': len(self.results['parameters']),
+            'total_subdomains': len(self.results['subdomains']),
+            'total_technologies': len(self.results['technologies'].get('technologies', [])),
             'unique_domains': len(domains)
         }
     
-    def _print_summary(self):
-        """Print summary with nice formatting"""
+    def _print_terminal_summary(self):
+        """Format and print summary to terminal"""
         stats = self.results['statistics']
-        
         print(f"\n{'='*50}")
         print("  RECONFORGE RESULTS SUMMARY")
         print(f"{'='*50}")
@@ -144,43 +221,52 @@ class ReconForge:
         print(f"    ├── API Routes ....... {stats['total_api_routes']}")
         print(f"    ├── JavaScript Files . {stats['total_js_files']}")
         print(f"    ├── Parameters ....... {stats['total_parameters']}")
+        print(f"    ├── Subdomains ....... {stats['total_subdomains']}")
+        print(f"    ├── Technologies ..... {stats['total_technologies']}")
         print(f"    └── Unique Domains ... {stats['unique_domains']}")
         print(f"{'='*50}")
-    
-    def _print_results(self):
-        """Print discovered results"""
-        if self.results['endpoints']:
-            print(f"\n[+] Endpoints Found:")
-            for endpoint in sorted(self.results['endpoints'])[:10]:
-                print(f"    • {endpoint}")
-            if len(self.results['endpoints']) > 10:
-                print(f"    ... and {len(self.results['endpoints']) - 10} more")
         
-        if self.results['api_routes']:
-            print(f"\n[+] API Routes Found:")
-            for route in sorted(self.results['api_routes'])[:10]:
-                print(f"    • {route}")
-            if len(self.results['api_routes']) > 10:
-                print(f"    ... and {len(self.results['api_routes']) - 10} more")
+        if self.results['subdomains']:
+            print(f"\n[+] Subdomains Found:")
+            for sub in sorted(self.results['subdomains'])[:15]:
+                print(f"    • {sub}")
+            if len(self.results['subdomains']) > 15:
+                print(f"    ... and {len(self.results['subdomains']) - 15} more")
+        
+        if self.results['technologies'].get('technologies'):
+            print(f"\n[+] Technologies Detected:")
+            tech_groups: Dict[str, List[str]] = {}
+            for tech in self.results['technologies']['technologies']:
+                cat = tech.get('category', 'General')
+                tech_groups.setdefault(cat, []).append(tech['name'])
+            for cat, items in tech_groups.items():
+                print(f"    • {cat}: {', '.join(sorted(set(items)))}")
+        
+        if self.results['endpoints']:
+            print(f"\n[+] Endpoints Discovered:")
+            for ep in sorted(self.results['endpoints'])[:15]:
+                print(f"    • {ep}")
+            if len(self.results['endpoints']) > 15:
+                print(f"    ... and {len(self.results['endpoints']) - 15} more")
 
 def main():
     """CLI entry point"""
     parser = argparse.ArgumentParser(
-        description="ReconForge - Advanced Web Reconnaissance & Endpoint Discovery",
+        description="ReconForge - Advanced Web Reconnaissance & Endpoint Discovery Framework",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
   reconforge -u https://example.com
-  reconforge -u example.com -d 2
-  reconforge -u https://api.example.com -o results/
-  reconforge -u https://example.com --json
+  reconforge -u https://example.com --subdomains --tech
+  reconforge -u https://example.com -d 2 -o results/
+  reconforge -u https://example.com --json | jq '.endpoints'
         """
     )
     
     parser.add_argument(
         '-u', '--url',
         required=True,
-        help='Target URL to scan (e.g., https://example.com)'
+        help='Target URL to scan'
     )
     
     parser.add_argument(
@@ -192,27 +278,39 @@ Examples:
     
     parser.add_argument(
         '-o', '--output',
-        help='Output directory for results'
+        help='Directory to save output files'
+    )
+    
+    parser.add_argument(
+        '--subdomains',
+        action='store_true',
+        help='Discover subdomains'
+    )
+    
+    parser.add_argument(
+        '--tech',
+        action='store_true',
+        help='Detect web technologies'
     )
     
     parser.add_argument(
         '--timeout',
         type=int,
         default=10,
-        help='Request timeout in seconds (default: 10)'
+        help='HTTP timeout in seconds (default: 10)'
     )
     
     parser.add_argument(
         '--threads',
         type=int,
         default=5,
-        help='Number of concurrent threads (default: 5)'
+        help='Concurrent worker threads (default: 5)'
     )
     
     parser.add_argument(
         '--json',
         action='store_true',
-        help='Output results in JSON format'
+        help='Output results in raw JSON to stdout'
     )
     
     parser.add_argument(
@@ -231,16 +329,24 @@ Examples:
         )
         
         forge = ReconForge(config)
-        results = forge.run(args.url, args.depth, args.output)
+        results = forge.run(
+            target=args.url,
+            depth=args.depth,
+            output_dir=args.output,
+            discover_subdomains=args.subdomains,
+            detect_tech=args.tech
+        )
         
         if args.json:
-            print(json.dumps(results, indent=2))
+            # Output pure JSON to stdout
+            sys.stdout.write(json.dumps(results, indent=2, default=str) + "\n")
+            sys.stdout.flush()
             
     except KeyboardInterrupt:
-        print("\n[!] Scan interrupted by user", file=sys.stderr)
+        sys.stderr.write("\n[!] Scan interrupted by user.\n")
         sys.exit(1)
     except Exception as e:
-        print(f"[!] Error: {e}", file=sys.stderr)
+        sys.stderr.write(f"[!] Error: {e}\n")
         sys.exit(1)
 
 if __name__ == "__main__":

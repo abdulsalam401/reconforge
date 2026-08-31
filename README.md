@@ -1,9 +1,11 @@
 <p align="center">
-  <img src="assets/banner.png" alt="ReconForge Banner" width="850">
+  <img src="assets/logo.png" alt="ReconForge Logo" width="180">
 </p>
 
+<h1 align="center">ReconForge</h1>
+
 <p align="center">
-  <strong>Advanced Web Reconnaissance & Endpoint Discovery Framework</strong>
+  <strong>Fast, Modular Web Reconnaissance & Attack Surface Discovery Framework</strong>
 </p>
 
 <p align="center">
@@ -69,14 +71,14 @@ pip install -e .
 reconforge -u https://example.com
 ```
 
-### 2. Deep Crawl with Custom Threads & Depth
+### 2. Full Reconnaissance (Subdomains + Tech Fingerprinting)
 ```bash
-reconforge -u https://example.com -d 2 --threads 10
+reconforge -u https://example.com --subdomains --tech
 ```
 
-### 3. Save Results to Output Directory
+### 3. Deep Crawl with Custom Threads & Output Directory
 ```bash
-reconforge -u https://example.com -d 2 -o results/
+reconforge -u https://example.com -d 2 --threads 10 -o results/
 ```
 
 ### 4. JSON Output for Automation Pipelines
@@ -93,6 +95,8 @@ reconforge -u https://example.com --json | jq '.endpoints'
 | `-u` | `--url` | Target URL to scan *(Required)* | - |
 | `-d` | `--depth` | Crawl depth | `1` |
 | `-o` | `--output` | Directory path to save results (`.json`, `.csv`, `.txt`) | `None` |
+| `--subdomains` | `--subdomains` | Discover subdomains via Certificate Transparency & Probing | `False` |
+| `--tech` | `--tech` | Fingerprint & detect web technologies / frameworks | `False` |
 | `-t` | `--timeout` | HTTP request timeout in seconds | `10` |
 | `--threads` | `--threads` | Number of concurrent worker threads | `5` |
 | `--json` | `--json` | Output results in raw JSON format | `False` |
